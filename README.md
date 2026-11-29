@@ -32,7 +32,7 @@ ShopKart is a multi-category online retailer. Traffic is healthy and customers a
 
 ## 3. Tools
 
-SQL Server (cleaning and analysis) | Power BI (dashboard) | Excel (traceability, scenarios) | Python/pandas (validation of results)
+SQL Server (cleaning and analysis) | Power BI (dashboard) | Excel (traceability, scenarios) 
 
 ---
 
