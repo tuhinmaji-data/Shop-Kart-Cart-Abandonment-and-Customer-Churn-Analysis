@@ -1,0 +1,137 @@
+/* =====================================================================
+   ShopKart - Cart Abandonment and Churn Analysis (SQL Server)
+   Table: customer  (50,000 rows imported from the Kaggle CSV)
+   Run from top to bottom.
+   ===================================================================== */
+
+-- 0. Add a customer ID (the source file has none)
+ALTER TABLE customer ADD customer_id INT IDENTITY(1,1);
+GO
+
+-- 1. Data quality report
+SELECT COUNT(*) AS total_rows,
+  SUM(CASE WHEN Age < 18 OR Age > 90 THEN 1 ELSE 0 END)         AS bad_age,
+  SUM(CASE WHEN Cart_Abandonment_Rate > 100 THEN 1 ELSE 0 END)  AS bad_abandon,
+  SUM(CASE WHEN Total_Purchases < 0 THEN 1 ELSE 0 END)          AS neg_purchases,
+  SUM(CASE WHEN Discount_Usage_Rate > 100 THEN 1 ELSE 0 END)    AS bad_discount,
+  SUM(CASE WHEN Mobile_App_Usage IS NULL THEN 1 ELSE 0 END)     AS null_mobile,
+  SUM(CASE WHEN Session_Duration_Avg IS NULL THEN 1 ELSE 0 END) AS null_session
+FROM customer;
+GO
+
+-- 2. Clean view: removes invalid age, abandonment above 100, negative purchases
+--    Expected: 49,880 rows
+CREATE VIEW clean_customers AS
+SELECT * FROM customer
+WHERE Cart_Abandonment_Rate BETWEEN 0 AND 100
+  AND (Age IS NULL OR Age BETWEEN 18 AND 90)
+  AND Total_Purchases >= 0;
+GO
+
+-- 3. Headline KPIs
+--    Expected: 57.0% abandonment, 28.9% churn, 22.3% high abandoners
+SELECT COUNT(*) AS customers,
+  AVG(CAST(Cart_Abandonment_Rate AS FLOAT)) AS avg_abandonment_pct,
+  AVG(CAST(Churned AS FLOAT)) * 100         AS churn_pct,
+  100.0 * SUM(CASE WHEN Cart_Abandonment_Rate >= 70 THEN 1 ELSE 0 END) / COUNT(*) AS pct_high_abandoners
+FROM clean_customers;
+
+-- 4. Does abandonment predict churn?
+--    Expected: churn 18% / 20% / 24% / 55% across the four bands
+SELECT CASE WHEN Cart_Abandonment_Rate < 40 THEN '1. Under 40%'
+            WHEN Cart_Abandonment_Rate < 55 THEN '2. 40-55%'
+            WHEN Cart_Abandonment_Rate < 70 THEN '3. 55-70%'
+            ELSE '4. 70%+' END AS abandonment_band,
+       COUNT(*) AS customers,
+       AVG(CAST(Churned AS FLOAT)) * 100 AS churn_pct,
+       AVG(Lifetime_Value) AS avg_lifetime_value
+FROM clean_customers
+GROUP BY CASE WHEN Cart_Abandonment_Rate < 40 THEN '1. Under 40%'
+              WHEN Cart_Abandonment_Rate < 55 THEN '2. 40-55%'
+              WHEN Cart_Abandonment_Rate < 70 THEN '3. 55-70%'
+              ELSE '4. 70%+' END
+ORDER BY abandonment_band;
+
+-- 5. Demographics (expected: flat, about 57% everywhere)
+SELECT CASE WHEN Age < 25 THEN '1. 18-24' WHEN Age < 35 THEN '2. 25-34'
+            WHEN Age < 45 THEN '3. 35-44' WHEN Age < 55 THEN '4. 45-54'
+            ELSE '5. 55+' END AS age_group,
+       COUNT(*) AS customers,
+       AVG(CAST(Cart_Abandonment_Rate AS FLOAT)) AS avg_abandonment,
+       AVG(CAST(Churned AS FLOAT)) * 100 AS churn_pct
+FROM clean_customers
+WHERE Age IS NOT NULL
+GROUP BY CASE WHEN Age < 25 THEN '1. 18-24' WHEN Age < 35 THEN '2. 25-34'
+              WHEN Age < 45 THEN '3. 35-44' WHEN Age < 55 THEN '4. 45-54'
+              ELSE '5. 55+' END
+ORDER BY age_group;
+
+SELECT Country, COUNT(*) AS customers,
+       AVG(CAST(Cart_Abandonment_Rate AS FLOAT)) AS avg_abandonment,
+       AVG(CAST(Churned AS FLOAT)) * 100 AS churn_pct
+FROM clean_customers GROUP BY Country ORDER BY avg_abandonment DESC;
+
+-- 6. Behaviour drivers by quartile (session, pages, mobile, login, email, service calls, order value, recency)
+WITH base AS (
+  SELECT c.customer_id, c.Cart_Abandonment_Rate AS ab, c.Churned, v.metric, v.val
+  FROM clean_customers c
+  CROSS APPLY (VALUES
+    ('Session_Duration_Avg',     c.Session_Duration_Avg),
+    ('Pages_Per_Session',        c.Pages_Per_Session),
+    ('Mobile_App_Usage',         c.Mobile_App_Usage),
+    ('Login_Frequency',          c.Login_Frequency),
+    ('Email_Open_Rate',          c.Email_Open_Rate),
+    ('Customer_Service_Calls',   c.Customer_Service_Calls),
+    ('Average_Order_Value',      c.Average_Order_Value),
+    ('Days_Since_Last_Purchase', c.Days_Since_Last_Purchase)
+  ) v(metric, val)
+  WHERE v.val IS NOT NULL
+), q AS (
+  SELECT *, NTILE(4) OVER (PARTITION BY metric ORDER BY val) AS quartile FROM base
+)
+SELECT metric, quartile, COUNT(*) AS customers,
+       AVG(CAST(ab AS FLOAT)) AS avg_abandonment,
+       AVG(CAST(Churned AS FLOAT)) * 100 AS churn_pct
+FROM q GROUP BY metric, quartile ORDER BY metric, quartile;
+
+-- 7. Revenue at risk: lifetime value of high abandoners who churned
+--    Expected: 6,075 customers, about 5.21M
+SELECT COUNT(*) AS high_abandoner_churners,
+       SUM(Lifetime_Value) AS lifetime_value_lost
+FROM clean_customers
+WHERE Cart_Abandonment_Rate >= 70 AND Churned = 1;
+GO
+
+-- 8. Segmentation view: engagement signals, tiers, service-call risk
+CREATE VIEW customer_segments AS
+SELECT c.*,
+  CASE WHEN Cart_Abandonment_Rate >= 70 THEN 1 ELSE 0 END AS high_abandoner,
+  (CASE WHEN Session_Duration_Avg <= 19.7 THEN 1 ELSE 0 END
+ + CASE WHEN Pages_Per_Session    <= 6.0  THEN 1 ELSE 0 END
+ + CASE WHEN Mobile_App_Usage     <= 12.5 THEN 1 ELSE 0 END
+ + CASE WHEN Login_Frequency      <= 6    THEN 1 ELSE 0 END
+ + CASE WHEN Email_Open_Rate      <= 9.9  THEN 1 ELSE 0 END) AS low_engagement_signals,
+  CASE WHEN Customer_Service_Calls >= 6 THEN 1 ELSE 0 END AS service_call_risk
+FROM clean_customers c;
+GO
+
+-- 9. Tier outcomes
+--    Expected customers: Healthy 32,553 | Watch 6,489 | At-Risk 5,404 | Critical 5,434
+--    Expected churn:     about 20%      | 30%         | 44%         | 64%
+SELECT CASE WHEN low_engagement_signals <= 1 THEN 'Healthy'
+            WHEN low_engagement_signals = 2  THEN 'Watch'
+            WHEN low_engagement_signals = 3  THEN 'At-Risk'
+            ELSE 'Critical' END AS tier,
+       COUNT(*) AS customers,
+       AVG(CAST(Churned AS FLOAT)) * 100 AS churn_pct
+FROM customer_segments
+GROUP BY CASE WHEN low_engagement_signals <= 1 THEN 'Healthy'
+              WHEN low_engagement_signals = 2  THEN 'Watch'
+              WHEN low_engagement_signals = 3  THEN 'At-Risk'
+              ELSE 'Critical' END;
+
+-- 10. Service-call risk (6+ calls). Expected: 24,723 customers, churn about 43%
+SELECT service_call_risk, COUNT(*) AS customers,
+       AVG(CAST(Churned AS FLOAT)) * 100 AS churn_pct
+FROM customer_segments
+GROUP BY service_call_risk;
