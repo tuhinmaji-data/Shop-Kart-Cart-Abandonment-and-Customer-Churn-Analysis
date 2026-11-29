@@ -4,7 +4,7 @@ A end-to-end Business Analyst project: from the business problem to SQL analysis
 
 > **Note:** ShopKart is a fictional client used for a practice project. The stakeholder interviews were simulated, and the dataset appears to be synthetic. The method is real; the conclusions should be re-checked on production data.
 
-![Dashboard](dashboard/shopkart_dashboard.png)
+
 
 ---
 
